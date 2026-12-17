@@ -593,5 +593,9 @@ def build_admin_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
             ),
         ],
                 [
-            InlineKeyboardButton(
+                            InlineKeyboardButton(
+                    text=f"قنوات الاشتراك ({channels_count}) 📢",
+                    callback_data="admin_channels",
+                ),
+
                 
