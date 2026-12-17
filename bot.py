@@ -1,12 +1,13 @@
-import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
 import logging
 import os
-import re
 import threading
-import requests
-from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatMemberStatus
+from collections import defaultdict, deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from google import genai
+from google.genai import types
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -22,580 +23,259 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "@Termux550").strip()
-CONTACT_HANDLE = os.getenv("CONTACT_HANDLE", "@W_7_8_9").strip()
-OWNER_ID = 5704987418
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+PORT = int(os.environ.get("PORT", "10000"))
+MAX_HISTORY_TURNS = 10
 
-ENV_ADMIN_IDS = [
-    int(item.strip())
-    for item in os.getenv("ADMIN_IDS", "").split(",")
-    if item.strip().isdigit()
-]
+MODES = {
+    "general": (
+        "عام",
+        "أنت مساعد ذكي ودود وواضح في بوت تيليغرام. أجب بدقة وبأسلوب عملي ومفيد.",
+    ),
+    "detailed": (
+        "شرح مفصل",
+        "أنت معلم وشرحك منظم وواضح. اشرح المفاهيم خطوة بخطوة مع أمثلة واضحة عند الحاجة.",
+    ),
+    "short": (
+        "مختصر",
+        "أجب بإيجاز شديد وبنقاط واضحة ومباشرة دون حشو.",
+    ),
+    "coder": (
+        "برمجي",
+        "أنت مهندس برمجيات خبير. قدم حلولاً دقيقة وأكواداً نظيفة ومغلفة جيداً مع تنبيه سريع للأخطاء المحتملة.",
+    ),
+}
 
-MONITOR_GROUP_ID = int(os.getenv("MONITOR_GROUP_ID", "-1005749884647"))
-SIGNATURE = "تم برمجة البوت بواسطة محمد — أمن سيبراني"
-
-CHANNELS_FILE = "channels.txt"
-ADMINS_FILE = "admins.txt"
-WARNINGS_FILE = "warnings.txt"
-BANNED_FILE = "banned_users.txt"
-RESTRICTED_FILE = "restricted_users.txt"
-KNOWN_USERS_FILE = "known_users.txt"
-DAILY_STATS_FILE = "daily_stats.txt"
-
-SYSTEM_PROMPT = (
-    "أنت مساعد ذكاء اصطناعي خبير وشامل في الأمن السيبراني والحماية الرقمية. "
-    "أجب على جميع الأسئلة المتعلقة بالأمن السيبراني، الحماية، الشبكات، البرمجة، "
-    "وتحليل الأنظمة بوضوح ودقة باللغة العربية. ركز على الجانب الدفاعي والتعليمي "
-    "ولا تقدم أي أدوات اختراق ضارة."
-)
-
-PROFANITY_WORDS = ["سب", "شتم", "قحبه", "عرص", "كلب", "حمار"]
-MUTE_COMMAND_WORDS = {"اكتمو", "اكتمه", "اكتم", "كتم"}
+user_modes: dict[int, str] = defaultdict(lambda: "general")
+user_histories: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_HISTORY_TURNS))
 
 
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"OK")
+        self.wfile.write(b"Bot is running")
 
-    def log_message(self, format: str, *args) -> None:
+    def log_message(self, format, *args):
         return
 
 
-def start_health_server() -> None:
-    port = int(os.getenv("PORT", "10000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
+def start_health_server():
+    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    logger.info("Health HTTP server listening on port %s", port)
 
 
-def is_owner(user_id: int) -> bool:
-    return user_id == OWNER_ID
+def build_gemini_client() -> genai.Client:
+    if GEMINI_API_KEY:
+        return genai.Client(api_key=GEMINI_API_KEY)
+    return genai.Client()
 
 
-def load_extra_admins() -> list[int]:
-    admins: list[int] = []
-    if os.path.exists(ADMINS_FILE):
-        with open(ADMINS_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                val = line.strip()
-                if val.isdigit():
-                    uid = int(val)
-                    if uid not in admins:
-                        admins.append(uid)
-    return admins
-
-
-def get_all_admin_ids() -> set[int]:
-    ids = {OWNER_ID}
-    ids.update(ENV_ADMIN_IDS)
-    ids.update(load_extra_admins())
-    return ids
-
-
-def is_admin(user_id: int) -> bool:
-    return user_id in get_all_admin_ids()
-
-
-def add_extra_admin(target_id: int) -> tuple[bool, str]:
-    if is_owner(target_id):
-        return False, f"الآيدي `{target_id}` هو المالك الأساسي للبوت بالفعل."
-    if target_id in ENV_ADMIN_IDS:
-        return False, f"الآيدي `{target_id}` مضاف مسبقاً ضمن متغيرات البيئة."
-    extra = load_extra_admins()
-    if target_id in extra:
-        return False, f"الآيدي `{target_id}` مضاف مسبقاً كأدمن."
-    extra.append(target_id)
-    with open(ADMINS_FILE, "w", encoding="utf-8") as f:
-        for uid in extra:
-            f.write(f"{uid}\n")
-    return True, f"✅ تمت إضافة المستخدم `{target_id}` كأدمن بنجاح."
-
-
-def remove_extra_admin(target_id: int) -> tuple[bool, str]:
-    if is_owner(target_id):
-        return False, "⚠️ لا يمكن حذف المالك الأساسي للبوت."
-    if target_id in ENV_ADMIN_IDS:
-        return False, f"⚠️ الآيدي `{target_id}` مضبوط من متغيرات البيئة؛ احذفه من Environment على Render."
-    extra = load_extra_admins()
-    if target_id not in extra:
-        return False, f"الآيدي `{target_id}` غير موجود في قائمة الأدمنية المضافين."
-    updated = [uid for uid in extra if uid != target_id]
-    with open(ADMINS_FILE, "w", encoding="utf-8") as f:
-        for uid in updated:
-            f.write(f"{uid}\n")
-    return True, f"🗑️ تم إزالة صلاحية الأدمن عن `{target_id}`."
-
-
-def clean_channel_username(channel: str) -> str:
-    ch = channel.strip()
-    if ch.startswith("https://t.me/"):
-        ch = ch.replace("https://t.me/", "").split("/")[0]
-    elif ch.startswith("http://t.me/"):
-        ch = ch.replace("http://t.me/", "").split("/")[0]
-    elif ch.startswith("t.me/"):
-        ch = ch.replace("t.me/", "").split("/")[0]
-    ch = ch.lstrip("@").strip()
-    return f"@{ch}" if ch else ""
-
-
-def load_channels() -> list[str]:
-    channels: list[str] = []
-    default_ch = clean_channel_username(CHANNEL_USERNAME)
-    if default_ch:
-        channels.append(default_ch)
-
-    if os.path.exists(CHANNELS_FILE):
-        with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                ch = clean_channel_username(line)
-                if ch and ch not in channels:
-                    channels.append(ch)
-    return channels
-
-
-def add_channel_to_file(channel: str) -> tuple[bool, str]:
-    ch = clean_channel_username(channel)
-    if not ch or len(ch) < 2:
-        return (
-            False,
-            "صيغة القناة غير صحيحة. أرسل يوزر مثل `@ChannelName` أو رابط `https://t.me/ChannelName`.",
-        )
-    current = load_channels()
-    if ch in current:
-        return False, f"القناة {ch} مضافة مسبقاً."
-
-    extra: list[str] = []
-    if os.path.exists(CHANNELS_FILE):
-        with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                item = clean_channel_username(line)
-                if item and item not in extra:
-                    extra.append(item)
-    extra.append(ch)
-    with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
-        for item in extra:
-            f.write(f"{item}\n")
-    return True, f"✅ تمت إضافة القناة {ch} إلى قائمة الاشتراك الإجباري."
-
-
-def remove_channel_from_file(channel: str) -> tuple[bool, str]:
-    ch = clean_channel_username(channel)
-    default_ch = clean_channel_username(CHANNEL_USERNAME)
-    if ch == default_ch:
-        return (
-            False,
-            f"⚠️ القناة الأساسية {default_ch} مضبوطة من الإعدادات ولا يمكن حذفها من هنا.",
-        )
-
-    if not os.path.exists(CHANNELS_FILE):
-        return False, "لا توجد قنوات إضافية محفوظة لحذفها."
-
-    extra: list[str] = []
-    found = False
-    with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-        for line in f:
-            item = clean_channel_username(line)
-            if not item:
-                continue
-            if item == ch:
-                found = True
-            elif item not in extra:
-                extra.append(item)
-
-    if not found:
-        return False, f"القناة {ch} غير موجودة في القائمة الإضافية."
-
-    with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
-        for item in extra:
-            f.write(f"{item}\n")
-    return True, f"🗑️ تم حذف القناة {ch} من الاشتراك الإجباري."
-
-
-def load_from_file(filename: str) -> dict[int, int]:
-    if not os.path.exists(filename):
-        return {}
-    data: dict[int, int] = {}
-    with open(filename, "r", encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split(":")
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                data[int(parts[0])] = int(parts[1])
-    return data
-
-
-def save_to_file(filename: str, data: dict[int, int]) -> None:
-    with open(filename, "w", encoding="utf-8") as f:
-        for uid, count in data.items():
-            f.write(f"{uid}:{count}\n")
-
-
-def add_warning_to_user(target_id: int) -> int:
-    warnings = load_from_file(WARNINGS_FILE)
-    current = warnings.get(target_id, 0) + 1
-    warnings[target_id] = current
-    save_to_file(WARNINGS_FILE, warnings)
-    return current
-
-
-def is_blocked_or_restricted(user_id: int) -> tuple[bool, int]:
-    banned = load_from_file(BANNED_FILE)
-    restricted = load_from_file(RESTRICTED_FILE)
-    if user_id in banned:
-        return True, 0
-    if user_id in restricted:
-        return True, restricted[user_id]
-    return False, 0
-
-
-def contains_profanity(text: str) -> bool:
-    text_lower = text.lower()
-    return any(word in text_lower for word in PROFANITY_WORDS)
-
-
-def record_daily_interaction(user_id: int) -> None:
-    today = datetime.date.today().isoformat()
-    with open(DAILY_STATS_FILE, "a", encoding="utf-8") as f:
-        f.write(f"{today}|{user_id}\n")
-
-
-def get_daily_stats() -> tuple[int, int]:
-    if not os.path.exists(DAILY_STATS_FILE):
-        return 0, 0
-    today = datetime.date.today().isoformat()
-    unique_users: set[str] = set()
-    total_questions = 0
-    with open(DAILY_STATS_FILE, "r", encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split("|")
-            if len(parts) == 2 and parts[0] == today:
-                unique_users.add(parts[1])
-                total_questions += 1
-    return len(unique_users), total_questions
-
-
-async def get_missing_channels(
-    user_id: int, context: ContextTypes.DEFAULT_TYPE
-) -> list[str]:
-    missing: list[str] = []
-    for channel in load_channels():
-        try:
-            member = await context.bot.get_chat_member(chat_id=channel, user_id=user_id)
-            if member.status not in {
-                ChatMemberStatus.MEMBER,
-                ChatMemberStatus.ADMINISTRATOR,
-                ChatMemberStatus.OWNER,
-            }:
-                missing.append(channel)
-        except Exception as e:
-            logger.error("Failed checking subscription for %s on %s: %s", user_id, channel, e)
-            missing.append(channel)
-    return missing
-
-
-def force_sub_keyboard(channels: list[str]) -> InlineKeyboardMarkup:
-    keyboard: list[list[InlineKeyboardButton]] = []
-    for ch in channels:
-        ch_clean = ch.lstrip("@")
-        keyboard.append(
-            [
-                InlineKeyboardButton(
-                    text=f"اشترك في القناة ({ch})",
-                    url=f"https://t.me/{ch_clean}",
-                )
-            ]
-        )
-    keyboard.append(
-        [
-            InlineKeyboardButton(
-                text="تحقق من الاشتراك ✅",
-                callback_data="check_sub",
-            )
-        ]
-    )
-    return InlineKeyboardMarkup(keyboard)
-
-
-def channels_menu_keyboard() -> InlineKeyboardMarkup:
+def main_menu_keyboard() -> InlineKeyboardMarkup:
     keyboard = [
         [
-            InlineKeyboardButton(text="➕ إضافة قناة", callback_data="ch_add"),
-            InlineKeyboardButton(text="➖ حذف قناة", callback_data="ch_remove"),
+            InlineKeyboardButton("تغيير الأسلوب", callback_data="menu_modes"),
+            InlineKeyboardButton("مسح الذاكرة", callback_data="reset_memory"),
         ],
         [
-            InlineKeyboardButton(text="⬅️ رجوع للوحة الأدمن", callback_data="admin_back"),
+            InlineKeyboardButton("المساعدة", callback_data="show_help"),
         ],
     ]
     return InlineKeyboardMarkup(keyboard)
 
 
-def admins_menu_keyboard() -> InlineKeyboardMarkup:
-    keyboard = [
-        [
-            InlineKeyboardButton(text="➕ إضافة أدمن", callback_data="adm_add"),
-            InlineKeyboardButton(text="➖ حذف أدمن", callback_data="adm_remove"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ رجوع للوحة الأدمن", callback_data="admin_back"),
-        ],
-    ]
-    return InlineKeyboardMarkup(keyboard)
+def modes_keyboard(current_mode: str) -> InlineKeyboardMarkup:
+    rows = []
+    items = list(MODES.items())
+    for i in range(0, len(items), 2):
+        row = []
+        for mode_key, (mode_label, _) in items[i : i + 2]:
+            prefix = "✓ " if mode_key == current_mode else ""
+            row.append(InlineKeyboardButton(f"{prefix}{mode_label}", callback_data=f"set_mode:{mode_key}"))
+        rows.append(row)
+    rows.append([InlineKeyboardButton("رجوع للقائمة", callback_data="back_menu")])
+    return InlineKeyboardMarkup(rows)
 
 
-def main_keyboard() -> InlineKeyboardMarkup:
-    keyboard = [
-        [
-            InlineKeyboardButton(text="قواعد البوت 🔒", callback_data="bot_rules"),
-        ],
-    ]
-    return InlineKeyboardMarkup(keyboard)
+def build_prompt_with_history(user_id: int, new_message: str) -> str:
+    history = list(user_histories[user_id])
+    if not history:
+        return new_message
 
-
-def ask_gemini_cyber(prompt: str) -> str:
-    if not GEMINI_API_KEY:
-        return "⚠️ لم يتم ضبط GEMINI_API_KEY في متغيرات البيئة على Render."
-
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    transcript = "\n".join(history)
+    return (
+        "سياق المحادثة السابقة:\n"
+        f"{transcript}\n\n"
+        "الرسالة الجديدة من المستخدم:\n"
+        f"{new_message}"
     )
-    payload = {
-        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.6, "maxOutputTokens": 1200},
-    }
-
-    try:
-        res = requests.post(url, json=payload, timeout=30)
-        res.raise_for_status()
-        data = res.json()
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return "لم أتمكن من توليد رد مناسب، يرجى إعادة صياغة السؤال."
-        parts = candidates[0].get("content", {}).get("parts", [])
-        return "".join(p.get("text", "") for p in parts).strip()
-    except requests.Timeout:
-        return "⏳ انتهت مهلة الاتصال بالذكاء الاصطناعي، أعد المحاولة بعد قليل."
-    except Exception as e:
-        logger.error("Gemini API Error: %s", e)
-        return "❌ حدث خطأ أثناء الاتصال بخدمة الذكاء الاصطناعي."
 
 
-def format_final_reply(answer: str) -> str:
-    return f"{answer}\n\n━━━━━━━━━━━━━━\n{SIGNATURE}\nللتواصل: {CONTACT_HANDLE}"
+def generate_gemini_reply(user_id: int, user_text: str) -> str:
+    mode_key = user_modes[user_id]
+    _, system_instruction = MODES.get(mode_key, MODES["general"])
+    prompt = build_prompt_with_history(user_id, user_text)
 
-
-async def send_log_to_group(
-    context: ContextTypes.DEFAULT_TYPE, user, question: str, answer: str
-) -> None:
-    username_text = f"@{user.username}" if user.username else "لا يوجد"
-    log_text = (
-        "📥 سجل تفاعل جديد\n"
-        f"👤 الاسم: {user.full_name}\n"
-        f"🔗 اليوزر: {username_text}\n"
-        f"🆔 الآيدي: `{user.id}`\n"
-        "━━━━━━━━━━━━━━\n"
-        f"❓ السؤال:\n{question}\n"
-        "━━━━━━━━━━━━━━\n"
-        f"🤖 الجواب:\n{answer}"
+    client = build_gemini_client()
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+        ),
     )
-    try:
-        for i in range(0, len(log_text), 4000):
-            await context.bot.send_message(
-                chat_id=MONITOR_GROUP_ID,
-                text=log_text[i : i + 4000],
-            )
-    except Exception as e:
-        logger.error("Failed to send log: %s", e)
+    reply_text = (response.text or "").strip()
+    if not reply_text:
+        return "لم أتمكن من توليد رد مناسب، جرّب إعادة صياغة سؤالك."
+
+    user_histories[user_id].append(f"المستخدم: {user_text}")
+    user_histories[user_id].append(f"المساعد: {reply_text}")
+    return reply_text
 
 
-async def mute_user_in_group(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    target_user_id: int,
-    target_name: str,
-    minutes: int | None = None,
-) -> None:
-    if not update.message or not update.effective_chat:
+async def send_long_message(update: Update, text: str):
+    if not update.effective_message:
         return
-    if update.effective_chat.type not in {"group", "supergroup"}:
-        await update.message.reply_text("ℹ️ أمر الكتم في المجموعة يعمل داخل مجموعات النقاش.")
-        return
-    if is_admin(target_user_id):
-        await update.message.reply_text("⚠️ لا يمكن كتم أدمن أو مالك البوت.")
-        return
+    for i in range(0, len(text), 4000):
+        chunk = text[i : i + 4000]
+        await update.effective_message.reply_text(chunk)
 
-    until_date = (
-        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)
-        if minutes and minutes > 0
-        else None
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not update.message:
+        return
+    mode_label, _ = MODES[user_modes[update.effective_user.id]]
+    text = (
+        "أهلاً بك يا محمد! البوت جاهز ويعمل بكامل طاقته.\n\n"
+        f"الأسلوب الحالي: {mode_label}\n"
+        "أرسل أي رسالة مباشرة للرد عبر Gemini، أو استخدم الأزرار والأوامر التالية:\n"
+        "• /mode — اختيار أسلوب الرد\n"
+        "• /reset — مسح سجل المحادثة الحالي\n"
+        "• /help — عرض التعليمات"
     )
-    permissions = ChatPermissions(can_send_messages=False)
-
-    try:
-        await context.bot.restrict_chat_member(
-            chat_id=update.effective_chat.id,
-            user_id=target_user_id,
-            permissions=permissions,
-            until_date=until_date,
-        )
-        duration_text = f" لمدة {minutes} دقيقة" if minutes and minutes > 0 else ""
-        polite_msg = (
-            f"تم كتم العضو {target_name}{duration_text} بكل احترام، "
-            "نرجو الالتزام بآداب النقاش وقواعد المجموعة."
-        )
-        await update.message.reply_text(polite_msg)
-    except Exception as e:
-        logger.error("Failed to mute user %s in chat %s: %s", target_user_id, update.effective_chat.id, e)
-        await update.message.reply_text(
-            "⚠️ تعذر تطبيق الكتم. تأكد أن البوت مشرف في المجموعة ولديه صلاحية تقييد الأعضاء."
-        )
+    await update.message.reply_text(text, reply_markup=main_menu_keyboard())
 
 
-async def unmute_user_in_group(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    target_user_id: int,
-    target_name: str,
-) -> None:
-    if not update.message or not update.effective_chat:
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
         return
-    if update.effective_chat.type not in {"group", "supergroup"}:
-        return
-
-    permissions = ChatPermissions(
-        can_send_messages=True,
-        can_send_audios=True,
-        can_send_documents=True,
-        can_send_photos=True,
-        can_send_videos=True,
-        can_send_video_notes=True,
-        can_send_voice_notes=True,
-        can_send_polls=True,
-        can_send_other_messages=True,
-        can_add_web_page_previews=True,
+    text = (
+        "طريقة الاستخدام:\n"
+        "1. اكتب سؤالك أو طلبك مباشرة في الدردشة.\n"
+        "2. استخدم /mode لتبديل أسلوب الإجابة (عام، شرح مفصل، مختصر، برمجي).\n"
+        "3. استخدم /reset إذا أردت بدء موضوع جديد بدون سياق سابق.\n\n"
+        "تأكد على Render من وجود TELEGRAM_BOT_TOKEN و GEMINI_API_KEY وأمر البدء python bot.py."
     )
-    try:
-        await context.bot.restrict_chat_member(
-            chat_id=update.effective_chat.id,
-            user_id=target_user_id,
-            permissions=permissions,
-        )
-        await update.message.reply_text(f"✅ تم فك الكتم عن {target_name}، أهلاً بعودتك للنقاش.")
-    except Exception as e:
-        logger.error("Failed to unmute user %s: %s", target_user_id, e)
-        await update.message.reply_text("⚠️ تعذر فك الكتم، تحقق من صلاحيات البوت في المجموعة.")
+    await update.message.reply_text(text, reply_markup=main_menu_keyboard())
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if not user or not update.message:
+async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not update.message:
         return
-
-    known = load_from_file(KNOWN_USERS_FILE)
-    if user.id not in known:
-        known[user.id] = 1
-        save_to_file(KNOWN_USERS_FILE, known)
-
-    blocked, days = is_blocked_or_restricted(user.id)
-    if blocked and not is_admin(user.id):
-        status_msg = (
-            "🚫 حسابك محظور."
-            if days == 0
-            else f"🚫 أنت مقيّد، ولا يمكنك استخدام البوت لمدة {days} يوم."
-        )
-        await update.message.reply_text(status_msg)
-        return
-
-    if update.message.chat.type == "private":
-        missing = await get_missing_channels(user.id, context)
-        if missing and not is_admin(user.id):
-            await update.message.reply_text(
-                "🔒 يجب الاشتراك في القنوات التالية أولاً لاستخدام البوت:",
-                reply_markup=force_sub_keyboard(missing),
-            )
-            return
-
-    welcome_text = (
-        f"أهلاً بك {user.first_name} في بوت الأمن السيبراني والحماية الذكية 🛡️\n\n"
-        "ملاحظة: ما حدا بيقدر يشوف رسائلك غيري أنا وانت (المطور).\n\n"
-        "اطرح أي سؤال يتعلق بالأمن السيبراني، الشبكات، الحماية، أو البرمجة وسأجيبك فوراً.\n\n"
-        f"{SIGNATURE}\n"
-        f"للتواصل: {CONTACT_HANDLE}"
+    current_mode = user_modes[update.effective_user.id]
+    current_label, _ = MODES[current_mode]
+    await update.message.reply_text(
+        f"الأسلوب الحالي: {current_label}\nاختر الأسلوب المطلوب:",
+        reply_markup=modes_keyboard(current_mode),
     )
-    await update.message.reply_text(welcome_text, reply_markup=main_keyboard())
 
 
-async def bot_rules_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    if not query or not query.message:
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not update.message:
         return
-    await query.answer()
-    rules = (
-        "📜 قواعد استخدام البوت:\n"
-        "1. البوت مخصص للأغراض التعليمية والدفاعية والأمن السيبراني الأخلاقي.\n"
-        "2. يُمنع منعاً باتاً طلب أدوات اختراق ضارة أو استهداف أشخاص.\n"
-        "3. الاحترام المتبادل واجب، وأي إساءة ستؤدي لتقييد الحساب فوراً.\n"
-        "4. جميع المحادثات خاصة ومحمية."
+    user_histories[update.effective_user.id].clear()
+    await update.message.reply_text(
+        "تم مسح ذاكرة المحادثة بنجاح. يمكنك البدء بموضوع جديد الآن.",
+        reply_markup=main_menu_keyboard(),
     )
-    await query.message.reply_text(rules)
 
 
-async def check_sub_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user:
         return
+
     await query.answer()
-    missing = await get_missing_channels(query.from_user.id, context)
-    if not missing:
+    user_id = query.from_user.id
+    data = query.data or ""
+
+    if data == "menu_modes":
+        current_mode = user_modes[user_id]
+        current_label, _ = MODES[current_mode]
         await query.edit_message_text(
-            "✅ تم التحقق من اشتراكك في جميع القنوات بنجاح. أرسل سؤالك الآن!"
+            f"الأسلوب الحالي: {current_label}\nاختر الأسلوب المطلوب:",
+            reply_markup=modes_keyboard(current_mode),
         )
-    else:
+    elif data.startswith("set_mode:"):
+        chosen_mode = data.split(":", 1)[1]
+        if chosen_mode in MODES:
+            user_modes[user_id] = chosen_mode
+            chosen_label, _ = MODES[chosen_mode]
+            await query.edit_message_text(
+                f"تم تفعيل أسلوب: {chosen_label}",
+                reply_markup=modes_keyboard(chosen_mode),
+            )
+    elif data == "reset_memory":
+        user_histories[user_id].clear()
         await query.edit_message_text(
-            "🔒 لا يزال ينقصك الاشتراك في القنوات التالية:",
-            reply_markup=force_sub_keyboard(missing),
+            "تم مسح ذاكرة المحادثة بنجاح.",
+            reply_markup=main_menu_keyboard(),
+        )
+    elif data == "show_help":
+        await query.edit_message_text(
+            "أرسل أي رسالة مباشرة وسأرد عليك عبر Gemini.\n"
+            "استخدم (/mode) لتغيير الأسلوب أو (/reset) لمسح الذاكرة.",
+            reply_markup=main_menu_keyboard(),
+        )
+    elif data == "back_menu":
+        mode_label, _ = MODES[user_modes[user_id]]
+        await query.edit_message_text(
+            f"القائمة الرئيسية — الأسلوب الحالي: {mode_label}",
+            reply_markup=main_menu_keyboard(),
         )
 
 
-def build_admin_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    banned_count = len(load_from_file(BANNED_FILE))
-    restricted_count = len(load_from_file(RESTRICTED_FILE))
-    users_count = len(load_from_file(KNOWN_USERS_FILE))
-    channels_count = len(load_channels())
-    admins_count = len(get_all_admin_ids())
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or not update.message or not update.message.text:
+        return
 
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                text=f"المحظورون ({banned_count}) 🚫",
-                callback_data="admin_banned",
-            ),
-            InlineKeyboardButton(
-                text=f"المقيدون ({restricted_count}) 🔇",
-                callback_data="admin_restricted",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"إحصائيات المستخدمين ({users_count}) 👥",
-                callback_data="admin_stats",
-            ),
-            InlineKeyboardButton(
-                text="إحصائيات اليوم 📊",
-                callback_data="admin_daily",
-            ),
-        ],
-                [
-                            InlineKeyboardButton(
-                    text=f"قنوات الاشتراك ({channels_count}) 📢",
-                    callback_data="admin_channels",
-                ),
+    user_id = update.effective_user.id
+    user_text = update.message.text.strip()
+    if not user_text:
+        return
 
-                
+    await update.message.chat.send_action(action="typing")
+
+    try:
+        reply = await asyncio.to_thread(generate_gemini_reply, user_id, user_text)
+    except Exception as exc:
+        logger.exception("Error while calling Gemini API: %s", exc)
+        reply = "حصل خطأ أثناء التواصل مع Gemini. تأكد من صحة GEMINI_API_KEY ومتغيرات البيئة على Render."
+
+    await send_long_message(update, reply)
+
+
+def main():
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
+
+    start_health_server()
+
+    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("mode", mode_command))
+    app.add_handler(CommandHandler("reset", reset_command))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    logger.info("Bot started!")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
