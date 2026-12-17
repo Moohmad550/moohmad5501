@@ -22,7 +22,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# إعداد المتغيرات الأساسية
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "@Termux550").strip()
@@ -575,15 +574,17 @@ def build_admin_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     keyboard = [
         [
             InlineKeyboardButton(
-                text=f"المحظورون ({banned_count})", callback_data="admin_banned"
+                text=f"المحظورون ({banned_count}) 🚫",
+                callback_data="admin_banned",
             ),
             InlineKeyboardButton(
-                text=f"المقيّدون ({restricted_count})", callback_data="admin_restricted"
+                text=f"المقيدون ({restricted_count}) 🔇",
+                callback_data="admin_restricted",
             ),
         ],
         [
             InlineKeyboardButton(
-                text=f"إحصائيات المستخدمين ({users_count})",
+                text=f"إحصائيات المستخدمين ({users_count}) 👥",
                 callback_data="admin_stats",
             ),
             InlineKeyboardButton(
@@ -591,6 +592,6 @@ def build_admin_panel(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
                 callback_data="admin_daily",
             ),
         ],
-        [
+                [
             InlineKeyboardButton(
-                text=f"قنوات الاشتراك (
+                
